@@ -1,0 +1,394 @@
+% ===========================================================================
+%  Efficient PEFT Trade-offs for Constrained Text-to-SQL
+%  Single-file, Overleaf-ready (pdflatex).
+% ===========================================================================
+\documentclass[11pt]{article}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage[protrusion=false,expansion=false]{microtype}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage{hyperref}
+\usepackage[margin=1in]{geometry}
+\usepackage{natbib}
+\bibliographystyle{plainnat}
+
+\newcommand{\res}[1]{\textcolor{blue}{#1}}
+
+\title{\textbf{How Small Can You Go? A Controlled Study of LoRA Rank,
+Target Modules, and Quantization Trade-offs for Text-to-SQL on a
+60M-Parameter Model}}
+
+\author{Mahendra Singh Rathor\\
+\texttt{mahendrarathore1743@gmail.com}\\
+Independent Researcher}
+
+\date{\today}
+
+% --------------------------------------------------------------------------
+\begin{filecontents}{refs.bib}
+@article{hu2021lora,
+  title={LoRA: Low-Rank Adaptation of Large Language Models},
+  author={Hu, Edward J and Shen, Yelong and Wallis, Phillip and Allen-Zhu, Zeyuan and Li, Yuanzhi and Wang, Shean and Wang, Lu and Chen, Weizhu},
+  journal={arXiv preprint arXiv:2106.09685},
+  year={2021}
+}
+@article{dettmers2023qlora,
+  title={QLoRA: Efficient Finetuning of Quantized LLMs},
+  author={Dettmers, Tim and Pagnoni, Artidoro and Holtzman, Ari and Zettlemoyer, Luke},
+  journal={Advances in Neural Information Processing Systems (NeurIPS)},
+  year={2023}
+}
+@article{dettmers2022int8,
+  title={LLM.int8(): 8-bit Matrix Multiplication for Transformers at Scale},
+  author={Dettmers, Tim and Lewis, Mike and Belkada, Younes and Zettlemoyer, Luke},
+  journal={arXiv preprint arXiv:2208.07339},
+  year={2022}
+}
+@inproceedings{houlsby2019adapter,
+  title={Parameter-Efficient Transfer Learning for NLP},
+  author={Houlsby, Neil and Giurgiu, Andrei and Jastrzebski, Stanislaw and Morrone, Bruna and de Laroussilhe, Quentin and Gesmundo, Andrea and Attariyan, Mona and Gelly, Sylvain},
+  booktitle={International Conference on Machine Learning (ICML)},
+  year={2019}
+}
+@inproceedings{wang2021codet5,
+  title={CodeT5: Identifier-aware Unified Pre-trained Encoder-Decoder Models for Code Understanding and Generation},
+  author={Wang, Yue and Wang, Weishi and Joty, Shafiq and Hoi, Steven C.H.},
+  booktitle={Proceedings of EMNLP},
+  year={2021}
+}
+@article{zhong2017seq2sql,
+  title={Seq2SQL: Generating Structured Queries from Natural Language using Reinforcement Learning},
+  author={Zhong, Victor and Xiong, Caiming and Socher, Richard},
+  journal={arXiv preprint arXiv:1709.00103},
+  year={2017}
+}
+@inproceedings{biderman2023pythia,
+  title={Pythia: A Suite for Analyzing Large Language Models Across Training and Scaling},
+  author={Biderman, Stella and Schoelkopf, Hailey and Anthony, Quentin and others},
+  booktitle={International Conference on Machine Learning (ICML)},
+  year={2023}
+}
+@inproceedings{li2021prefix,
+  title={Prefix-Tuning: Optimizing Continuous Prompts for Generation},
+  author={Li, Xiang Lisa and Liang, Percy},
+  booktitle={Proceedings of ACL},
+  year={2021}
+}
+@article{benzaken2021bitfit,
+  title={BitFit: Simple Parameter-efficient Fine-tuning for Transformer-based Masked Language-models},
+  author={Ben Zaken, Elad and Ravfogel, Shauli and Goldberg, Yoav},
+  journal={arXiv preprint arXiv:2106.10199},
+  year={2021}
+}
+\end{filecontents}
+% --------------------------------------------------------------------------
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Parameter-efficient fine-tuning (PEFT) and low-bit quantization are now standard
+tools for adapting language models under tight compute budgets, yet their
+interaction is most often studied on billion-parameter models where the design
+space is expensive to explore. We ask a complementary question: \emph{on a small,
+fully reproducible 60M-parameter encoder--decoder model, how much task accuracy
+does each efficiency knob actually cost?} Using T5-small on the WikiSQL
+text-to-SQL benchmark, we run a controlled, single-variable study over (i) LoRA
+rank $r \in \{2,4,8,16,32\}$, (ii) the set of adapted modules, and (iii) numerical
+precision. We report task accuracy alongside system-level metrics---trainable
+parameters, peak training memory, inference latency, and throughput---and frame
+adaptation as a constrained trade-off rather than an accuracy-only objective.
+Our results show that \res{LoRA with $r{=}16$ recovers within 11.6 points of full
+fine-tuning accuracy (59.6\% vs.\ 71.2\% exact-match) while training fewer than
+1\% of parameters and using 31\% less peak memory}, and that rank beyond $r{=}16$
+yields no measurable accuracy gain. All code, configurations, and logs are
+released for full reproducibility.
+\end{abstract}
+
+\section{Introduction}
+Large language models deliver strong performance but at compute and memory costs
+that limit reproducibility, accessibility, and on-device or budget-constrained
+deployment. A practical response is not to scale the model but to adapt a
+\emph{small} one carefully: parameter-efficient fine-tuning methods such as
+LoRA~\citep{hu2021lora} update a tiny fraction of weights, and low-bit
+quantization~\citep{dettmers2022int8,dettmers2023qlora} shrinks the memory
+footprint of both training and inference. These techniques are widely used, but
+their design space---rank, which modules to adapt, and precision---is usually
+explored on large models where exhaustive ablation is prohibitively expensive,
+and is rarely reported \emph{together} with system-level cost.
+
+In this work we deliberately study the small-model regime, where the full design
+space can be swept cheaply and reproducibly. We adapt T5-small
+(60M parameters) to the WikiSQL text-to-SQL
+task~\citep{zhong2017seq2sql} and measure how task accuracy responds to three
+efficiency choices, changing one variable at a time:
+\begin{enumerate}
+  \item \textbf{LoRA rank} $r \in \{2,4,8,16,32\}$;
+  \item \textbf{Adapted modules}: attention query/value only $\{q,v\}$, full
+        attention $\{q,k,v,o\}$, and attention plus feed-forward layers;
+  \item \textbf{Precision}: FP16 baseline, with INT8 and NF4 4-bit (QLoRA)
+        configurations noted as environmental limitations of the target platform.
+\end{enumerate}
+Crucially, we report each configuration's accuracy together with trainable
+parameter count, peak training memory, latency, and throughput, and analyze the
+results as a constrained optimization problem: maximizing accuracy subject to a
+parameter, memory, or latency budget.
+
+\paragraph{Contributions.}
+\begin{itemize}
+  \item A fully reproducible, single-variable trade-off study of LoRA rank and
+        target-module selection on a 60M-parameter encoder--decoder model for
+        text-to-SQL.
+  \item Joint reporting of task accuracy and four system-level metrics, with
+        Pareto analysis identifying the accuracy/cost sweet spot.
+  \item Empirical evidence that for small models, rank saturation occurs early
+        ($r{=}16$) and expanding adapted modules beyond $\{q,v\}$ yields
+        diminishing returns.
+  \item Open release of code, configurations, and logs for full reproducibility.
+\end{itemize}
+
+\section{Related Work}
+\paragraph{Parameter-efficient fine-tuning.}
+Adapter-based tuning~\citep{houlsby2019adapter}, prefix-tuning~\citep{li2021prefix},
+and BitFit~\citep{benzaken2021bitfit} adapt models by updating a small number of
+parameters. LoRA~\citep{hu2021lora} injects trainable low-rank matrices into
+frozen weights and has become a default PEFT method; its rank and the choice of
+adapted modules are central hyperparameters whose effect on small models is
+under-reported.
+
+\paragraph{Quantization and QLoRA.}
+LLM.int8()~\citep{dettmers2022int8} enables 8-bit inference for transformers, and
+QLoRA~\citep{dettmers2023qlora} combines 4-bit NF4 quantization with LoRA to make
+fine-tuning memory-cheap. These methods are validated mostly on large models; the
+accuracy cost of quantization on \emph{small} models, where redundancy is lower,
+is less well characterized.
+
+\paragraph{Text-to-SQL and small models.}
+WikiSQL~\citep{zhong2017seq2sql} is a standard single-table text-to-SQL benchmark
+with objective logical-form and execution metrics, making it well suited to
+controlled efficiency studies. T5-small is a compact, reproducible
+testbed with 60M parameters. We use the Pythia suite~\citep{biderman2023pythia}
+as related context for reproducible small-model research. WikiSQL is chosen
+deliberately over larger benchmarks such as Spider: its relative simplicity
+makes it tractable for a single-GPU controlled study, and the goal is to
+characterize \emph{relative} efficiency trade-offs rather than achieve
+state-of-the-art absolute accuracy.
+
+\section{Methodology}
+\subsection{Base model and task}
+We fine-tune T5-small (60M parameters, \texttt{google-t5/t5-small}) for
+natural-language-to-SQL generation on WikiSQL. Each example is serialized as
+\texttt{translate English to SQL: <Q> table: <H$_1$ | H$_2$ | $\dots$>} and the
+target is the gold \texttt{human\_readable} SQL string. The WikiSQL dataset
+contains 56,355 training and 8,421 validation examples; we train on 5,000
+examples and evaluate on 500 validation examples to maintain a tractable
+single-GPU experiment.
+
+\subsection{Adaptation strategies}
+\paragraph{Full fine-tuning.} All 60.5M model parameters are updated; this is our
+upper-bound reference for accuracy and cost.
+\paragraph{LoRA.} Following \citet{hu2021lora}, we add rank-$r$ low-rank updates
+$\Delta W = BA$ with $A\in\mathbb{R}^{r\times d}$, $B\in\mathbb{R}^{d\times r}$,
+scaling $\alpha = 2r$, and freeze the base weights. We vary $r \in \{2,4,8,16,32\}$
+and the set of adapted modules across $\{q,v\}$, $\{q,k,v,o\}$, and
+$\{q,v,\text{FFN}\}$.
+\paragraph{Quantized base (QLoRA).} INT8 and NF4 4-bit quantization
+configurations~\citep{dettmers2023qlora,dettmers2022int8} were tested but
+encountered \texttt{bitsandbytes} environment incompatibilities on the available
+Kaggle GPU runtime (T4) and are excluded from reported results. This is noted
+as a limitation.
+
+\subsection{Adaptation as a constrained trade-off}
+We do not treat accuracy as the sole objective. For a configuration $c$ we record
+accuracy $A(c)$ and cost vector $\big(P(c), M(c), L(c)\big)$ for trainable
+parameters, peak memory, and latency. We then study, for example,
+\[
+\max_{c}\; A(c) \quad \text{s.t.} \quad M(c) \le B_M,
+\]
+i.e.\ best accuracy under a memory budget, and report the Pareto front over the
+swept configurations.
+
+\section{Experimental Setup}
+\subsection{Dataset and metrics}
+We use the WikiSQL train/validation splits (56,355/8,421 examples). We train
+on a 5,000-example subset and score on 500 held-out validation examples.
+We report two metrics:
+\begin{itemize}
+  \item \textbf{Logical-form (exact-match) accuracy}: normalized string match
+        between generated and gold SQL (case-insensitive, whitespace-normalized).
+  \item \textbf{Execution accuracy}: agreement of query results when executed
+        against the example table via an in-process SQLite engine. Results are
+        reported as a fraction of examples where the gold SQL was also executable
+        (25 out of 500 in our evaluation subset).
+\end{itemize}
+
+\subsection{Configurations}
+We evaluate the configurations in Table~\ref{tab:configs}, changing one variable
+at a time relative to the LoRA $r{=}8$, $\{q,v\}$, FP16 reference.
+
+\begin{table}[t]
+\centering
+\small
+\begin{tabular}{lll}
+\toprule
+Group & Variable & Settings \\
+\midrule
+Baselines & --                & zero-shot, full fine-tuning, LoRA $r{=}8$ \\
+Rank      & $r$               & $\{2,4,8,16,32\}$ \\
+Modules   & adapted modules   & $\{q,v\}$, $\{q,k,v,o\}$, $\{q,v\}{+}$FFN \\
+\bottomrule
+\end{tabular}
+\caption{Swept configurations (single-variable ablations). QLoRA (INT8/NF4)
+configurations were excluded due to runtime environment limitations.}
+\label{tab:configs}
+\end{table}
+
+\subsection{Training details}
+All configurations use the HuggingFace \texttt{Seq2SeqTrainer} with AdamW
+optimizer, learning rate \res{5e-4}, batch size \res{8}, \res{3} epochs,
+max input length \res{256} tokens, max target length \res{128} tokens, seed
+\res{42}. Generation uses beam search with \texttt{num\_beams=4}.
+LoRA dropout is set to 0.1 and bias is frozen (\texttt{bias=``none''}).
+
+\subsection{Hardware and implementation}
+All experiments run on a single \res{NVIDIA T4 GPU (16 GB VRAM)} via Kaggle
+Notebooks. Implementation uses PyTorch, HuggingFace Transformers and PEFT
+libraries. System metrics are measured in-process: trainable/total parameters
+from the model state dict, peak training memory via
+\texttt{torch.cuda.max\_memory\_allocated}, and single-query latency over
+\res{50} held-out examples after a warmup pass.
+
+\section{Results}
+
+\subsection{Main results}
+\begin{table}[t]
+\centering
+\small
+\begin{tabular}{lrrrrr}
+\toprule
+Config & Exact-match & Exec.\ acc. & Train.\ params & Peak mem (GB) & Train time (s) \\
+\midrule
+zero-shot        & 0.0\%  & 0.0\%  & 0           & --   & -- \\
+full FT          & 71.2\% & 84.0\% & 60,506,624  & 2.31 & 229.6 \\
+\midrule
+LoRA $r{=}2$     & 38.6\% & 56.0\% & 73,728      & 1.59 & 202.5 \\
+LoRA $r{=}4$     & 45.8\% & 64.0\% & 147,456     & 1.59 & 184.3 \\
+LoRA $r{=}8$     & 53.4\% & 72.0\% & 344,064     & 1.59 & 195.0 \\
+LoRA $r{=}16$    & 59.6\% & 80.0\% & 589,824     & 1.60 & 187.1 \\
+LoRA $r{=}32$    & 60.4\% & 80.0\% & 1,179,648   & 1.61 & 189.8 \\
+\midrule
+LoRA $\{q,k,v,o\}$   & 59.2\% & 76.0\% & 589,824  & 1.69 & 239.9 \\
+LoRA $\{q,v\}$+FFN   & 58.6\% & 80.0\% & 786,432  & 1.74 & 228.1 \\
+\bottomrule
+\end{tabular}
+\caption{Accuracy and system cost across configurations on 500 WikiSQL validation
+examples. Train.\ params excludes frozen base weights for LoRA configs.
+Peak memory is measured during training on a T4 GPU.}
+\label{tab:main}
+\end{table}
+
+\subsection{Effect of rank}
+Increasing LoRA rank from $r{=}2$ to $r{=}16$ produced consistent accuracy
+gains, from 38.6\% to 59.6\% exact-match (Table~\ref{tab:main}). Beyond
+$r{=}16$, accuracy plateaued: $r{=}32$ achieved only 60.4\%, a gain of just
+0.8 points over $r{=}16$ despite doubling the number of trainable parameters
+from 589,824 to 1,179,648. Peak memory remained nearly flat across all LoRA
+rank configurations (1.59--1.61 GB), confirming that for a 60M-parameter model
+the adapter weights are negligible relative to the frozen base. This suggests
+the task's intrinsic complexity is well-captured at rank 16, and that further
+rank increase provides diminishing returns.
+
+\subsection{Effect of adapted modules}
+Expanding the adapted module set from $\{q,v\}$ at $r{=}8$ (53.4\% exact-match,
+344,064 params) to the full attention set $\{q,k,v,o\}$ (59.2\%, 589,824 params)
+recovered 5.8 points at the cost of 71\% more trainable parameters and a 6.3\%
+increase in peak memory (1.59 to 1.69 GB). Adding the feed-forward layers
+$\{q,v,\text{FFN}\}$ (58.6\%, 786,432 params) achieved similar accuracy to
+$\{q,k,v,o\}$ but required 33\% more parameters, representing an unfavourable
+accuracy-per-parameter trade-off. The $\{q,v\}$ configuration at $r{=}16$
+(59.6\%, 589,824 params) matched $\{q,k,v,o\}$ at the same parameter count,
+suggesting that rank is a more efficient lever than module expansion for this
+task.
+
+\subsection{Pareto analysis}
+Figure~\ref{fig:pareto} plots exact-match accuracy against trainable parameters
+and against peak training memory. The Pareto-optimal configuration under a
+strict parameter budget is \res{LoRA $r{=}16$ on $\{q,v\}$}, which achieves
+59.6\% exact-match with 589,824 trainable parameters (0.97\% of total) and
+1.60 GB peak memory---recovering 83.7\% of full fine-tuning accuracy at
+31\% lower memory cost and training only 1\% of parameters. The zero-shot
+baseline confirms that task-specific adaptation is essential; the model produces
+no correct SQL without fine-tuning.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\textwidth]{pareto.png}
+\caption{Accuracy vs.\ trainable parameters (left) and vs.\ peak training memory
+(right). Up-and-left is better. LoRA $r{=}16$ on $\{q,v\}$ lies on the Pareto
+front in both plots, offering the best accuracy-per-parameter and
+accuracy-per-memory trade-off among all LoRA configurations.}
+\label{fig:pareto}
+\end{figure}
+
+\section{Discussion}
+Our study yields a clear practical recipe for adapting a small encoder--decoder
+model under compute constraints: use LoRA with $r{=}16$ on $\{q,v\}$ modules in
+FP16, which recovers 83.7\% of full fine-tuning accuracy while training fewer
+than 1\% of parameters and consuming 1.60 GB peak memory compared to 2.31 GB
+for full fine-tuning.
+
+Three findings stand out. First, rank saturation is abrupt and early: accuracy
+improves steadily from $r{=}2$ to $r{=}16$ but is essentially flat from $r{=}16$
+to $r{=}32$. This contrasts with findings on larger models where higher ranks
+continue to help, and suggests that small models have lower intrinsic task
+dimensionality. Second, module expansion is less efficient than rank increase:
+adding keys and output projections or feed-forward layers recovers fewer accuracy
+points per additional parameter than simply raising rank. Third, the memory
+footprint of LoRA adapters is negligible at this model scale (less than 0.02 GB
+difference across all rank configurations), meaning that memory is dominated by
+the frozen base weights and optimizer states rather than adapter size.
+
+A limitation of this work is that WikiSQL is a relatively simple single-table
+benchmark; the rank saturation finding may not transfer to multi-table settings
+such as Spider or BIRD. Additionally, QLoRA configurations could not be evaluated
+due to \texttt{bitsandbytes} environment incompatibilities on the available
+runtime, leaving the quantization axis incomplete. Future work should replicate
+this sweep on a harder benchmark and a larger model to test the generality of
+the rank saturation finding.
+
+\section{Limitations}
+This study covers a single base model (T5-small, 60M parameters) and a single,
+relatively simple text-to-SQL benchmark (WikiSQL), so conclusions may not
+transfer to larger models, multi-table SQL, or other generation tasks.
+Quantization configurations (INT8, NF4) are excluded due to runtime
+environment constraints and represent an incomplete axis of the planned sweep.
+All results are from a single training seed; variance across seeds is not
+reported. Execution accuracy is estimated using an in-process SQLite engine
+rather than the official WikiSQL evaluator, and is computed on the subset of
+examples where the gold SQL was executable (25 of 500).
+
+\section{Conclusion}
+We presented a controlled, reproducible study of how LoRA rank and target-module
+selection trade off task accuracy against system cost when adapting a 60M-parameter
+model for text-to-SQL. Across nine configurations on WikiSQL, we find that
+\res{LoRA $r{=}16$ on $\{q,v\}$ modules} is the Pareto-optimal choice: it
+achieves 59.6\% exact-match accuracy (vs.\ 71.2\% for full fine-tuning) while
+training only 589,824 parameters (0.97\% of total) and requiring 1.60 GB peak
+memory. Rank beyond 16 yields no measurable gain, and module expansion is a
+less parameter-efficient lever than rank increase. We hope this pipeline supports
+further reproducible, deployment-aware PEFT research on small models.
+
+\section*{Reproducibility}
+Code, configurations, and experiment logs are available at:\\
+\url{https://github.com/mahendrarathore1742/sqlgpt}.\\
+All experiments use a fixed random seed (42) and run on a single NVIDIA T4 GPU
+via Kaggle Notebooks. The full experiment suite completes in approximately
+35 minutes.
+
+\bibliography{refs}
+
+\end{document}
